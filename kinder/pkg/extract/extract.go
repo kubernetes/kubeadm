@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -51,6 +52,9 @@ const (
 	kubeadmBinary = "kubeadm"
 	kubeletBinary = "kubelet"
 	kubectlBinary = "kubectl"
+
+	// LocalBuildEnv is the env var holding a Kubernetes source directory to build from
+	LocalBuildEnv = "KINDER_LOCAL_KUBE_BUILD"
 )
 
 var (
@@ -78,6 +82,9 @@ const (
 
 	// LocalRepositorySource describe a src that is hosted in local repository
 	LocalRepositorySource
+
+	// LocalBuildSource describe a src that is built from the Kubernetes source directory
+	LocalBuildSource
 )
 
 // GetSourceType returns the src type descriptor
@@ -91,6 +98,11 @@ func GetSourceType(src string) SourceType {
 	} else if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
 		return RemoteRepositorySource
 	} else if v, err := K8sVersion.ParseSemantic(src); err == nil {
+		// If the provided src is SemVer and the env var LocalBuildEnv is set,
+		// this is a local build.
+		if os.Getenv(LocalBuildEnv) != "" {
+			return LocalBuildSource
+		}
 		if v.BuildMetadata() != "" {
 			return CILabelOrVersionSource
 		}
@@ -224,6 +236,8 @@ func (e *Extractor) Extract() (paths map[string]string, err error) {
 		f = extractFromHTTP
 	case LocalRepositorySource:
 		f = extractFromLocalDir
+	case LocalBuildSource:
+		f = extractFromLocalBuild
 	default:
 		return nil, errors.Errorf("source %s did not resolve to a valid source type", e.src)
 	}
@@ -652,4 +666,94 @@ func ResolveLabel(src string) (version string, err error) {
 	}
 
 	return fmt.Sprintf("v%s", v.String()), nil
+}
+
+func extractFromLocalBuild(src string, files []string, dst string, m fileNameMutator, addVersionFileToDst bool) (paths map[string]string, err error) {
+	dir, err := buildFromKubeRoot(os.Stdout, os.Getenv(LocalBuildEnv))
+	if err != nil {
+		return nil, err
+	}
+
+	return extractFromLocalDir(dir, files, dst, m, addVersionFileToDst)
+}
+
+func buildFromKubeRoot(out io.Writer, kubeRoot string) (string, error) {
+	kubeRoot, err := filepath.Abs(kubeRoot)
+	if err != nil {
+		return "", errors.Wrapf(err, "error resolving %s", kubeRoot)
+	}
+
+	fmt.Fprintf(out, "# building Kubernetes from %s\n\n", kubeRoot)
+	cmd := exec.Command("make", "quick-release-images",
+		"KUBE_EXTRA_WHAT=cmd/kubeadm cmd/kubelet cmd/kubectl",
+		"KUBE_BUILD_CONFORMANCE=n",
+		"KUBE_VERBOSE=0",
+	)
+	cmd.Dir = kubeRoot
+	cmd.Env = append(os.Environ(), "KUBE_BUILD_PLATFORMS=linux/"+runtime.GOARCH)
+	cmd.Stdout = out
+	cmd.Stderr = out
+	if err := cmd.Run(); err != nil {
+		return "", errors.Wrapf(err, "error building Kubernetes from %s", kubeRoot)
+	}
+
+	version, err := KubeRootVersion(kubeRoot)
+	if err != nil {
+		return "", err
+	}
+
+	dir := filepath.Join(kubeRoot, "_output", "kinder")
+	if err := os.RemoveAll(dir); err != nil {
+		return "", errors.Wrapf(err, "error cleaning %s", dir)
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", errors.Wrapf(err, "error creating %s", dir)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "version"), []byte(version), 0644); err != nil {
+		return "", errors.Wrapf(err, "error creating the version file in %s", dir)
+	}
+
+	binDir := filepath.Join(kubeRoot, "_output", "dockerized", "bin", "linux", runtime.GOARCH)
+	imageDir := filepath.Join(kubeRoot, "_output", "release-images", runtime.GOARCH)
+	links := map[string]string{}
+	for _, b := range allKubernetesBinaries {
+		links[b] = filepath.Join(binDir, b)
+	}
+	for _, i := range AllKubernetesImages {
+		links[i] = filepath.Join(imageDir, i)
+	}
+	for name, target := range links {
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			return "", errors.Wrapf(err, "error linking %s in %s", target, dir)
+		}
+	}
+
+	return dir, nil
+}
+
+// KubeRootVersion returns the gitVersion of the Kubernetes source directory
+func KubeRootVersion(kubeRoot string) (string, error) {
+	const (
+		gitVersionKey              = "gitVersion"
+		printWorkspaceStatusScript = "hack/print-workspace-status.sh"
+	)
+	cmd := exec.Command(filepath.Join(kubeRoot, printWorkspaceStatusScript))
+	cmd.Dir = kubeRoot
+	output, err := cmd.Output()
+	if err != nil {
+		return "", errors.Wrapf(err, "error reading the Kubernetes version from %s", kubeRoot)
+	}
+
+	for _, line := range strings.Split(string(output), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == gitVersionKey {
+			if _, err := K8sVersion.ParseSemantic(fields[1]); err != nil {
+				return "", errors.Wrapf(err, "invalid %s %s from %s in %s",
+					gitVersionKey, fields[1], printWorkspaceStatusScript, kubeRoot)
+			}
+			return fields[1], nil
+		}
+	}
+	return "", errors.Errorf("could not find %s from %s in %s",
+		gitVersionKey, printWorkspaceStatusScript, kubeRoot)
 }

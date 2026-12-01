@@ -86,7 +86,16 @@ func newTaskCmdBuilder(w *Workflow) (c *taskCmdBuilder, err error) {
 
 // defines a list of custom utility functions that can be used in workflow templates
 var funcMap = template.FuncMap{
-	"resolve": extract.ResolveLabel, // e.g. used in templates >> stable: '{{ resolve "release/stable" }}' or {{ "ci/latest" | resolve }}
+	"resolve": resolve, // e.g. used in templates >> stable: '{{ resolve "release/stable" }}' or {{ "ci/latest" | resolve }}
+}
+
+func resolve(src string) (string, error) {
+	kubeRoot := os.Getenv(extract.LocalBuildEnv)
+	if kubeRoot == "" {
+		return extract.ResolveLabel(src)
+	}
+
+	return extract.KubeRootVersion(kubeRoot)
 }
 
 // expand takes a string that might contain a golang template and process it
