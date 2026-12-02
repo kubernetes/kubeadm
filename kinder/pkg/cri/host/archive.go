@@ -117,6 +117,12 @@ func EditArchiveRepositories(reader io.Reader, writer io.Writer, editRepositorie
 				return err
 			}
 			hdr.Size = int64(len(b))
+		} else if hdr.Name == "index.json" {
+			b, err = editIndexRepositories(b, editRepositories)
+			if err != nil {
+				return err
+			}
+			hdr.Size = int64(len(b))
 		}
 
 		// write to the output tarball
@@ -183,6 +189,30 @@ func editManifestRepositories(raw []byte, editRepositories func(string) string) 
 	}
 
 	return json.Marshal(entries)
+}
+
+func editIndexRepositories(raw []byte, editRepositories func(string) string) ([]byte, error) {
+	var index map[string]any
+	if err := json.Unmarshal(raw, &index); err != nil {
+		return nil, err
+	}
+
+	manifests, _ := index["manifests"].([]any)
+	for _, m := range manifests {
+		manifest, _ := m.(map[string]any)
+		annotations, _ := manifest["annotations"].(map[string]any)
+		name, ok := annotations["io.containerd.image.name"].(string)
+		if !ok {
+			continue
+		}
+		if i := strings.LastIndex(name, ":"); i > 0 {
+			annotations["io.containerd.image.name"] = editRepositories(name[:i]) + name[i:]
+		} else {
+			annotations["io.containerd.image.name"] = editRepositories(name)
+		}
+	}
+
+	return json.Marshal(index)
 }
 
 // returns repository:tag:ref
