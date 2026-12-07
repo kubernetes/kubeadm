@@ -9,7 +9,7 @@ vars:
   kubeletVersion: "{{ resolve `ci/latest-1.37` }}"
   kubernetesVersion: "{{ resolve `ci/latest` }}"
   ignorePreflightErrors: "KubeletVersion"
-  ginkgoSkip: "\\[MinimumKubeletVersion:(1.38)\\]"
+  ginkgoSkip: "\\[MinimumKubeletVersion:(1.38|1.39)\\]"
   controlPlaneNodes: 3
 tasks:
 - import: skew-x-on-y-tasks.yaml
