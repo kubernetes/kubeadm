@@ -38,12 +38,29 @@ import (
 //
 // The implementation assumes that the kubeadm/kubelet/kubectl binaries and all the necessary images
 // for the new kubernetes version are available in the /kinder/upgrade/{version} folder.
-func KubeadmUpgrade(c *status.Cluster, upgradeVersion *version.Version, patchesDir, ignorePreflightErrors string, wait time.Duration, vLevel int) (err error) {
+func KubeadmUpgrade(c *status.Cluster, upgradeVersion *version.Version, patchesDir, ignorePreflightErrors string, wait time.Duration, vLevel int, verifyWorkloads bool) (err error) {
 	if upgradeVersion == nil {
 		return errors.New("kubeadm-upgrade actions requires the --upgrade-version parameter to be set")
 	}
 
 	nodeList := c.K8sNodes().EligibleForActions()
+	var check *upgradeWorkloadCheck
+	// Dry runs use a zero timeout, and --only-node may not replace the full control plane.
+	if verifyWorkloads && wait > 0 && len(nodeList) == len(c.K8sNodes()) {
+		check, err = prepareUpgradeWorkloadCheck(c, wait)
+		if err != nil {
+			return errors.Wrap(err, "prepare upgrade workloads")
+		}
+		defer func() {
+			if cleanupErr := check.cleanup(); cleanupErr != nil {
+				if err == nil {
+					err = cleanupErr
+				} else {
+					log.Warn(cleanupErr)
+				}
+			}
+		}()
+	}
 
 	for _, n := range nodeList {
 		preloadNodeUpgradeImages(n, upgradeVersion)
@@ -103,6 +120,12 @@ func KubeadmUpgrade(c *status.Cluster, upgradeVersion *version.Version, patchesD
 		}
 		if err != nil {
 			return err
+		}
+	}
+
+	if check != nil {
+		if err := check.verify(upgradeVersion, wait); err != nil {
+			return errors.Wrap(err, "verify workloads before kubelet upgrade")
 		}
 	}
 

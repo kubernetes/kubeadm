@@ -31,20 +31,21 @@ import (
 )
 
 type flagpole struct {
-	Name                  string
-	UsePhases             bool
-	UpgradeVersion        string
-	CopyCerts             string
-	Discovery             string
-	OnlyNode              string
-	DryRun                bool
-	VLevel                int
-	PatchesDir            string
-	Wait                  time.Duration
-	IgnorePreflightErrors string
-	KubeadmConfigVersion  string
-	FeatureGate           string
-	EncryptionAlgorithm   string
+	Name                     string
+	UsePhases                bool
+	UpgradeVersion           string
+	VerifyWorkloadsOnUpgrade bool
+	CopyCerts                string
+	Discovery                string
+	OnlyNode                 string
+	DryRun                   bool
+	VLevel                   int
+	PatchesDir               string
+	Wait                     time.Duration
+	IgnorePreflightErrors    string
+	KubeadmConfigVersion     string
+	FeatureGate              string
+	EncryptionAlgorithm      string
 }
 
 // NewCommand returns a new cobra.Command for exec
@@ -87,6 +88,7 @@ func NewCommand() *cobra.Command {
 		"upgrade-version", "",
 		"defines the target upgrade version (it should match the version of upgrades binaries)",
 	)
+	cmd.Flags().BoolVar(&flags.VerifyWorkloadsOnUpgrade, "verify-workloads-on-upgrade", true, "verify workloads across the control-plane phase of a full kubeadm upgrade")
 	cmd.Flags().StringVar(
 		&flags.CopyCerts,
 		"copy-certs", string(actions.CopyCertsModeManual),
@@ -185,6 +187,7 @@ func runE(flags *flagpole, cmd *cobra.Command, args []string) (err error) {
 		actions.Discovery(discovery),
 		actions.Wait(flags.Wait),
 		actions.UpgradeVersion(upgradeVersion),
+		actions.VerifyWorkloadsOnUpgrade(flags.VerifyWorkloadsOnUpgrade),
 		actions.VLevel(flags.VLevel),
 		actions.PatchesDir(flags.PatchesDir),
 		actions.IgnorePreflightErrors(flags.IgnorePreflightErrors),

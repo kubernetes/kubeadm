@@ -49,7 +49,7 @@ var actionRegistry = map[string]func(*status.Cluster, *RunOptions) error{
 		return KubeadmJoin(c, flags.usePhases, flags.copyCertsMode, flags.discoveryMode, flags.kubeadmConfigVersion, flags.patchesDir, flags.ignorePreflightErrors, flags.wait, flags.vLevel)
 	},
 	"kubeadm-upgrade": func(c *status.Cluster, flags *RunOptions) error {
-		return KubeadmUpgrade(c, flags.upgradeVersion, flags.patchesDir, flags.ignorePreflightErrors, flags.wait, flags.vLevel)
+		return KubeadmUpgrade(c, flags.upgradeVersion, flags.patchesDir, flags.ignorePreflightErrors, flags.wait, flags.vLevel, flags.verifyWorkloadsOnUpgrade)
 	},
 	"kubeadm-reset": func(c *status.Cluster, flags *RunOptions) error {
 		return KubeadmReset(c, flags.vLevel)
@@ -111,6 +111,11 @@ func UpgradeVersion(upgradeVersion *K8sVersion.Version) Option {
 	}
 }
 
+// VerifyWorkloadsOnUpgrade enables continuity checks across a full control-plane upgrade.
+func VerifyWorkloadsOnUpgrade(verify bool) Option {
+	return func(r *RunOptions) { r.verifyWorkloadsOnUpgrade = verify }
+}
+
 // Discovery option instructs kubeadm join to use a specific discovery mode
 func Discovery(discoveryMode DiscoveryMode) Option {
 	return func(r *RunOptions) {
@@ -169,17 +174,18 @@ func EncryptionAlgorithm(algorithm string) Option {
 
 // RunOptions holds options supplied to actions.Run
 type RunOptions struct {
-	usePhases             bool
-	copyCertsMode         CopyCertsMode
-	discoveryMode         DiscoveryMode
-	wait                  time.Duration
-	upgradeVersion        *K8sVersion.Version
-	vLevel                int
-	patchesDir            string
-	ignorePreflightErrors string
-	kubeadmConfigVersion  string
-	featureGate           string
-	encryptionAlgorithm   string
+	usePhases                bool
+	copyCertsMode            CopyCertsMode
+	discoveryMode            DiscoveryMode
+	wait                     time.Duration
+	upgradeVersion           *K8sVersion.Version
+	verifyWorkloadsOnUpgrade bool
+	vLevel                   int
+	patchesDir               string
+	ignorePreflightErrors    string
+	kubeadmConfigVersion     string
+	featureGate              string
+	encryptionAlgorithm      string
 }
 
 // DiscoveryMode defines discovery mode supported by kubeadm join
