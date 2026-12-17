@@ -17,9 +17,15 @@ limitations under the License.
 package actions
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"k8s.io/apimachinery/pkg/util/version"
 )
 
 func TestMakeUpgradeWorkload(t *testing.T) {
@@ -94,4 +100,107 @@ func TestUpgradeLeaderRequiresPostReadinessRenewal(t *testing.T) {
 	if !leader.record(upgradeLeader{holder: "cp-2_new", renewed: start.Add(2 * time.Second)}) {
 		t.Fatal("fresh renewal by the observed upgraded holder was rejected")
 	}
+}
+
+func TestWaitForUpgradeLeader(t *testing.T) {
+	const targetTag = "v1.39.0-alpha.0.255_0e29604183f53c"
+	target := version.MustParseSemantic("v1.39.0-alpha.0.255+0e29604183f53c")
+	for _, tt := range []struct {
+		name, oldVersion, holder, imageTag string
+		ready, renew, want                 bool
+	}{
+		{"same version keeps holder", target.String(), "cp_old", targetTag, true, true, true},
+		{"new build rejects old holder", "1.39.0-alpha.0.255+abc123", "cp_old", targetTag, true, true, false},
+		{"new build accepts new holder", "1.39.0-alpha.0.255+abc123", "cp_new", targetTag, true, true, true},
+		{"same version rejects stale lease", target.String(), "cp_old", targetTag, true, false, false},
+		{"same version rejects unready pod", target.String(), "cp_old", targetTag, false, true, false},
+		{"rejects wrong image", target.String(), "cp_old", "v1.38.0", true, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			leaseReads := 0
+			check := upgradeWorkloadCheck{
+				oldLeader: "cp_old", oldVersion: tt.oldVersion, controlPlanes: []string{"cp"},
+				kubectl: func(_ context.Context, _ []byte, args ...string) ([]byte, error) {
+					switch args[1] {
+					case "leases.coordination.k8s.io":
+						leaseReads++
+						// Read #2 seeds a Ready leader. Read #3 cannot pass
+						// until it sees an actual renewal by the same holder.
+						stamp := time.Unix(1, 0).UTC()
+						if tt.renew && leaseReads >= 4 {
+							stamp = stamp.Add(time.Second)
+						}
+						return json.Marshal(map[string]any{
+							"apiVersion": "coordination.k8s.io/v1", "kind": "Lease",
+							"spec": map[string]any{"holderIdentity": tt.holder, "renewTime": stamp.Format(time.RFC3339Nano)},
+						})
+					case "pods":
+						status := "False"
+						if tt.ready {
+							status = "True"
+						}
+						return json.Marshal(map[string]any{
+							"apiVersion": "v1", "kind": "Pod",
+							"spec": map[string]any{"containers": []any{map[string]string{
+								"name": "kube-controller-manager", "image": "registry.k8s.io/kube-controller-manager:" + tt.imageTag,
+							}}},
+							"status": map[string]any{"conditions": []any{map[string]string{"type": "Ready", "status": status}}},
+						})
+					default:
+						return nil, fmt.Errorf("unexpected kubectl command: %v", args)
+					}
+				},
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+			defer cancel()
+			holder, err := check.waitForUpgradeLeader(ctx, target, time.Millisecond)
+			if tt.want {
+				if err != nil || holder != tt.holder || leaseReads < 4 {
+					t.Fatalf("holder = %q, reads = %d, err = %v", holder, leaseReads, err)
+				}
+			} else if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("want deadline exceeded, got %v", err)
+			}
+		})
+	}
+}
+
+func TestPollUpgradeObservation(t *testing.T) {
+	readErr := errors.New("API server temporarily unavailable")
+	invalid := errors.New("invalid observation")
+	t.Run("recover", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		calls := 0
+		err := pollUpgradeObservation(ctx, time.Millisecond, func(context.Context) (bool, error) {
+			calls++
+			if calls == 1 {
+				return false, upgradeObservationError{readErr}
+			}
+			return true, nil
+		})
+		if err != nil || calls != 2 {
+			t.Fatalf("calls = %d, err = %v", calls, err)
+		}
+	})
+	t.Run("bounded", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		err := pollUpgradeObservation(ctx, time.Millisecond, func(context.Context) (bool, error) {
+			return false, upgradeObservationError{readErr}
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), readErr.Error()) {
+			t.Fatalf("want timeout with last read error, got %v", err)
+		}
+	})
+	t.Run("does not hide invalid responses", func(t *testing.T) {
+		calls := 0
+		err := pollUpgradeObservation(context.Background(), time.Millisecond, func(context.Context) (bool, error) {
+			calls++
+			return false, invalid
+		})
+		if err != invalid || calls != 1 {
+			t.Fatalf("calls = %d, err = %v", calls, err)
+		}
+	})
 }

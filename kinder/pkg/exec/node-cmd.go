@@ -19,6 +19,7 @@ package exec
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -105,6 +106,20 @@ func (c *NodeCmd) DryRun() *NodeCmd {
 }
 
 func (c *NodeCmd) runInnnerCommand() error {
+	return c.runInnerCommandContext(context.Background())
+}
+
+// OutputContext runs the command and keeps stdout separate from diagnostics.
+func (c *NodeCmd) OutputContext(ctx context.Context) ([]byte, error) {
+	var stdout, stderr bytes.Buffer
+	c.stdout, c.stderr = &stdout, &stderr
+	if err := c.runInnerCommandContext(ctx); err != nil {
+		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+func (c *NodeCmd) runInnerCommandContext(ctx context.Context) error {
 	// define the proxy command used to pass the command to the node container
 	command := "docker"
 
@@ -133,7 +148,7 @@ func (c *NodeCmd) runInnnerCommand() error {
 	)
 
 	// create the proxy commands
-	cmd := exec.Command(command, args...)
+	cmd := exec.CommandContext(ctx, command, args...)
 
 	// redirects flows if requested
 	if c.stdin != nil {

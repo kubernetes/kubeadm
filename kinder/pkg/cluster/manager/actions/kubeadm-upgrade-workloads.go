@@ -17,21 +17,19 @@ limitations under the License.
 package actions
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
 	"time"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/dynamic"
-	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/kubeadm/kinder/pkg/cluster/status"
 )
 
@@ -41,8 +39,6 @@ type upgradeWorkload struct {
 }
 
 var (
-	upgradeNamespaces = schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
-	upgradePods       = schema.GroupVersionResource{Version: "v1", Resource: "pods"}
 	upgradeLeases     = schema.GroupVersionResource{Group: "coordination.k8s.io", Version: "v1", Resource: "leases"}
 	upgradeRevisions  = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "controllerrevisions"}
 	upgradeDeployment = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
@@ -59,7 +55,8 @@ var (
 const upgradeWorkloadLabel = "kinder.kubeadm.k8s.io/upgrade-workload"
 
 type upgradeWorkloadCheck struct {
-	api           dynamic.Interface
+	kubectl       func(context.Context, []byte, ...string) ([]byte, error)
+	oldVersion    string
 	namespace     string
 	oldLeader     string
 	controlPlanes []string
@@ -86,15 +83,6 @@ type upgradePod struct {
 func prepareUpgradeWorkloadCheck(c *status.Cluster, timeout time.Duration) (*upgradeWorkloadCheck, error) {
 	cp := c.BootstrapControlPlane()
 	cp.Infof("recording existing workloads before control-plane upgrade")
-	config, err := clientcmd.BuildConfigFromFlags("", c.KubeConfigPath())
-	if err != nil {
-		return nil, err
-	}
-	config.Timeout = 10 * time.Second
-	api, err := dynamic.NewForConfig(config)
-	if err != nil {
-		return nil, err
-	}
 	current, err := cp.KubeadmVersion()
 	if err != nil {
 		return nil, err
@@ -117,30 +105,40 @@ func prepareUpgradeWorkloadCheck(c *status.Cluster, timeout time.Duration) (*upg
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	check := &upgradeWorkloadCheck{api: api}
+	check := &upgradeWorkloadCheck{
+		oldVersion: current.String(),
+		kubectl: func(ctx context.Context, input []byte, args ...string) ([]byte, error) {
+			cmd := cp.Command("kubectl", append([]string{"--kubeconfig=/etc/kubernetes/admin.conf", "--request-timeout=10s"}, args...)...).Silent()
+			if input != nil {
+				cmd.Stdin(bytes.NewReader(input))
+			}
+			return cmd.OutputContext(ctx)
+		},
+	}
 	for _, node := range c.ControlPlanes() {
 		check.controlPlanes = append(check.controlPlanes, node.Name())
 	}
-	original, err := check.leader(ctx)
-	check.oldLeader = original.holder
+	err = pollUpgradeObservation(ctx, time.Second, func(ctx context.Context) (bool, error) {
+		original, err := check.leader(ctx)
+		check.oldLeader = original.holder
+		return original.holder != "", err
+	})
 	if err != nil {
-		return nil, err
-	}
-	if check.oldLeader == "" {
-		return nil, fmt.Errorf("kube-controller-manager lease has no holder")
+		return nil, fmt.Errorf("wait for original kube-controller-manager lease holder: %w", err)
 	}
 
 	node := cp.Name()
 	if workers := c.Workers(); len(workers) > 0 {
 		node = workers[0].Name()
 	}
-	ns, err := api.Resource(upgradeNamespaces).Create(ctx, &unstructured.Unstructured{Object: map[string]interface{}{
+	ns := &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]interface{}{"generateName": "kinder-upgrade-workloads-"},
-	}}, metav1.CreateOptions{})
+	}}
+	created, err := check.create(ctx, ns)
 	if err != nil {
 		return nil, err
 	}
-	check.namespace = ns.GetName()
+	check.namespace = created.GetName()
 	ok := false
 	defer func() {
 		if !ok {
@@ -150,7 +148,9 @@ func prepareUpgradeWorkloadCheck(c *status.Cluster, timeout time.Duration) (*upg
 		}
 	}()
 	for _, w := range upgradeWorkloads {
-		_, err := api.Resource(w.gvr).Namespace(check.namespace).Create(ctx, makeUpgradeWorkload(w, image, node), metav1.CreateOptions{})
+		obj := makeUpgradeWorkload(w, image, node)
+		obj.SetNamespace(check.namespace)
+		_, err := check.create(ctx, obj)
 		if err != nil {
 			return nil, fmt.Errorf("create %s: %w", w.kind, err)
 		}
@@ -209,10 +209,7 @@ func makeUpgradeWorkload(w upgradeWorkload, image, node string) *unstructured.Un
 func (c *upgradeWorkloadCheck) cleanup() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := c.api.Resource(upgradeNamespaces).Delete(ctx, c.namespace, metav1.DeleteOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
+	_, err := c.kubectl(ctx, nil, "delete", "namespace", c.namespace, "--ignore-not-found", "--wait=false")
 	return err
 }
 
@@ -230,9 +227,12 @@ func (previous *upgradeLeader) record(current upgradeLeader) bool {
 }
 
 func (c *upgradeWorkloadCheck) leader(ctx context.Context) (upgradeLeader, error) {
-	obj, err := c.api.Resource(upgradeLeases).Namespace("kube-system").Get(ctx, "kube-controller-manager", metav1.GetOptions{})
+	obj, err := c.get(ctx, "kube-system", resourceName(upgradeLeases), "kube-controller-manager")
 	if err != nil {
 		return upgradeLeader{}, err
+	}
+	if obj == nil {
+		return upgradeLeader{}, nil
 	}
 	id, _, err := unstructured.NestedString(obj.Object, "spec", "holderIdentity")
 	if err != nil {
@@ -252,23 +252,20 @@ func (c *upgradeWorkloadCheck) leader(ctx context.Context) (upgradeLeader, error
 	return upgradeLeader{holder: id, renewed: stamp}, nil
 }
 
-func (c *upgradeWorkloadCheck) verify(target *version.Version, timeout time.Duration) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
+func (c *upgradeWorkloadCheck) waitForUpgradeLeader(ctx context.Context, target *version.Version, interval time.Duration) (string, error) {
 	var last string
 	var readyLeader upgradeLeader
-	err := wait.PollUntilContextCancel(ctx, time.Second, true, func(ctx context.Context) (bool, error) {
+	err := pollUpgradeObservation(ctx, interval, func(ctx context.Context) (bool, error) {
 		observed, err := c.leader(ctx)
 		holder := observed.holder
-		if apierrors.IsNotFound(err) {
-			readyLeader = upgradeLeader{}
-			return false, nil
-		}
 		if err != nil {
+			readyLeader = upgradeLeader{}
 			return false, err
 		}
 		last = holder
-		if holder == "" || holder == c.oldLeader || observed.renewed.IsZero() {
+		// A same-version upgrade can leave the manifests and holder unchanged.
+		// Still require an observed renewal after the target Pod is Ready.
+		if holder == "" || (holder == c.oldLeader && c.oldVersion != target.String()) || observed.renewed.IsZero() {
 			readyLeader = upgradeLeader{}
 			return false, nil
 		}
@@ -276,13 +273,14 @@ func (c *upgradeWorkloadCheck) verify(target *version.Version, timeout time.Dura
 			if !strings.HasPrefix(holder, node+"_") {
 				continue
 			}
-			pod, err := c.api.Resource(upgradePods).Namespace("kube-system").Get(ctx, "kube-controller-manager-"+node, metav1.GetOptions{})
-			if apierrors.IsNotFound(err) {
+			pod, err := c.get(ctx, "kube-system", "pods", "kube-controller-manager-"+node)
+			if err != nil {
+				readyLeader = upgradeLeader{}
+				return false, err
+			}
+			if pod == nil {
 				readyLeader = upgradeLeader{}
 				return false, nil
-			}
-			if err != nil {
-				return false, err
 			}
 			items, _, _ := unstructured.NestedSlice(pod.Object, "spec", "containers")
 			for _, item := range items {
@@ -296,11 +294,8 @@ func (c *upgradeWorkloadCheck) verify(target *version.Version, timeout time.Dura
 						// Seed after observing Ready, not from the lease fetched before
 						// the mirror Pod. An intervening old leader may still be in it.
 						seed, err := c.leader(ctx)
-						if apierrors.IsNotFound(err) {
-							readyLeader = upgradeLeader{}
-							return false, nil
-						}
 						if err != nil {
+							readyLeader = upgradeLeader{}
 							return false, err
 						}
 						if seed.holder == observed.holder && !seed.renewed.IsZero() {
@@ -318,7 +313,17 @@ func (c *upgradeWorkloadCheck) verify(target *version.Version, timeout time.Dura
 		return false, nil
 	})
 	if err != nil {
-		return fmt.Errorf("wait for upgraded kube-controller-manager leader (old=%q, last=%q): %w", c.oldLeader, last, err)
+		return "", fmt.Errorf("wait for upgraded kube-controller-manager leader (old=%q, last=%q): %w", c.oldLeader, last, err)
+	}
+	return last, nil
+}
+
+func (c *upgradeWorkloadCheck) verify(target *version.Version, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	leader, err := c.waitForUpgradeLeader(ctx, target, time.Second)
+	if err != nil {
+		return err
 	}
 	after, err := c.snapshot(ctx, 1)
 	if err != nil {
@@ -327,10 +332,8 @@ func (c *upgradeWorkloadCheck) verify(target *version.Version, timeout time.Dura
 	if err = compareUpgradeSnapshots(c.before, after); err != nil {
 		return err
 	}
-	deployments := c.api.Resource(upgradeDeployment).Namespace(c.namespace)
 	for _, replicas := range []int{2, 1} {
-		body := []byte(fmt.Sprintf(`{"spec":{"replicas":%d}}`, replicas))
-		if _, err := deployments.Patch(ctx, "deployment", types.MergePatchType, body, metav1.PatchOptions{}, "scale"); err != nil {
+		if _, err := c.kubectl(ctx, nil, "scale", "deployment/deployment", "-n", c.namespace, fmt.Sprintf("--replicas=%d", replicas)); err != nil {
 			return err
 		}
 		scaled, err := c.snapshot(ctx, replicas)
@@ -354,15 +357,15 @@ func (c *upgradeWorkloadCheck) verify(target *version.Version, timeout time.Dura
 			}
 		}
 	}
-	fmt.Printf("Verified five workloads across the control-plane upgrade; Deployment scaled up and back down with new leader %s\n", last)
+	fmt.Printf("Verified five workloads across the control-plane upgrade; Deployment scaled up and back down with controller-manager leader %s\n", leader)
 	return nil
 }
 
 func (c *upgradeWorkloadCheck) snapshot(ctx context.Context, deploymentReplicas int) (upgradeSnapshot, error) {
 	var out upgradeSnapshot
-	err := wait.PollUntilContextCancel(ctx, time.Second, true, func(ctx context.Context) (bool, error) {
+	err := pollUpgradeObservation(ctx, time.Second, func(ctx context.Context) (bool, error) {
 		next := upgradeSnapshot{objects: map[string]upgradeObject{}, pods: map[string]upgradePod{}}
-		pods, err := c.api.Resource(upgradePods).Namespace(c.namespace).List(ctx, metav1.ListOptions{})
+		pods, err := c.list(ctx, c.namespace, "pods")
 		if err != nil {
 			return false, err
 		}
@@ -399,9 +402,12 @@ func (c *upgradeWorkloadCheck) snapshot(ctx context.Context, deploymentReplicas 
 			if counts[name] != want {
 				return false, nil
 			}
-			obj, err := c.api.Resource(w.gvr).Namespace(c.namespace).Get(ctx, name, metav1.GetOptions{})
+			obj, err := c.get(ctx, c.namespace, resourceName(w.gvr), name)
 			if err != nil {
 				return false, err
+			}
+			if obj == nil {
+				return false, nil
 			}
 			obs, found, _ := unstructured.NestedInt64(obj.Object, "status", "observedGeneration")
 			if found && obs < obj.GetGeneration() {
@@ -416,7 +422,7 @@ func (c *upgradeWorkloadCheck) snapshot(ctx context.Context, deploymentReplicas 
 			next.objects[name] = upgradeObject{uid: obj.GetUID(), generation: obj.GetGeneration(), revision: rev, currentRevision: cur, updateRevision: upd}
 		}
 		for _, gvr := range []schema.GroupVersionResource{upgradeReplicaSet, upgradeRevisions} {
-			items, err := c.api.Resource(gvr).Namespace(c.namespace).List(ctx, metav1.ListOptions{})
+			items, err := c.list(ctx, c.namespace, resourceName(gvr))
 			if err != nil {
 				return false, err
 			}
@@ -433,6 +439,67 @@ func (c *upgradeWorkloadCheck) snapshot(ctx context.Context, deploymentReplicas 
 		return out, fmt.Errorf("wait for workload Pods and revisions: %w", err)
 	}
 	return out, nil
+}
+
+func resourceName(gvr schema.GroupVersionResource) string {
+	if gvr.Group == "" {
+		return gvr.Resource
+	}
+	return gvr.Resource + "." + gvr.Group
+}
+
+func (c *upgradeWorkloadCheck) create(ctx context.Context, obj *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	body, err := json.Marshal(obj)
+	if err != nil {
+		return nil, err
+	}
+	result, err := c.kubectl(ctx, body, "create", "-f", "-", "-o=json")
+	if err != nil {
+		return nil, err
+	}
+	var created unstructured.Unstructured
+	return &created, json.Unmarshal(result, &created)
+}
+
+type upgradeObservationError struct{ error }
+
+func (c *upgradeWorkloadCheck) get(ctx context.Context, namespace, resource, name string) (*unstructured.Unstructured, error) {
+	result, err := c.kubectl(ctx, nil, "get", resource, name, "-n", namespace, "-o=json", "--ignore-not-found")
+	if err != nil {
+		return nil, upgradeObservationError{err}
+	}
+	if len(bytes.TrimSpace(result)) == 0 {
+		return nil, nil
+	}
+	var obj unstructured.Unstructured
+	return &obj, json.Unmarshal(result, &obj)
+}
+
+func (c *upgradeWorkloadCheck) list(ctx context.Context, namespace, resource string) (*unstructured.UnstructuredList, error) {
+	result, err := c.kubectl(ctx, nil, "get", resource, "-n", namespace, "-o=json")
+	if err != nil {
+		return nil, upgradeObservationError{err}
+	}
+	var list unstructured.UnstructuredList
+	return &list, json.Unmarshal(result, &list)
+}
+
+// Retry reads within the caller's deadline. Do not retry mutations, invalid
+// responses, or workload comparisons, and retain failed read diagnostics.
+func pollUpgradeObservation(ctx context.Context, interval time.Duration, observe func(context.Context) (bool, error)) error {
+	var last error
+	err := wait.PollUntilContextCancel(ctx, interval, true, func(ctx context.Context) (bool, error) {
+		done, err := observe(ctx)
+		if read, ok := err.(upgradeObservationError); ok {
+			last = read.error
+			return false, nil
+		}
+		return done, err
+	})
+	if err != nil && ctx.Err() != nil && last != nil {
+		return fmt.Errorf("%w (last read error: %v)", err, last)
+	}
+	return err
 }
 
 func upgradeReady(pod *unstructured.Unstructured) bool {
