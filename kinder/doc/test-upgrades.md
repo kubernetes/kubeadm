@@ -55,15 +55,6 @@ Also in this case:
 kinder do kubeadm-upgrade --upgrade-version vY
 ```
 
-By default, a full upgrade verifies that the existing ReplicationController,
-ReplicaSet, Deployment, DaemonSet and StatefulSet keep their Pod identities,
-restart counts and workload revisions after an upgraded controller manager takes
-the leader lease and before the kubelets are upgraded. The existing Deployment
-is scaled up and back down to check reconciliation. Use
-`--verify-workloads-on-upgrade=false` to skip these checks when isolating an
-upgrade failure. The continuity check is not run for dry runs or partial
-`--only-node` upgrades.
-
 As usual:
 
 - you can use the `--only-node` flag to execute actions only on a selected node.
