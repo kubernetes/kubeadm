@@ -143,6 +143,25 @@ jobGroups:
   - initVersion: -3
     kubernetesVersion: -2
 
+- name: verify-test-workloads
+  testInfraJobSpec:
+    targetFile: kubeadm-kinder-verify-test-workloads.yaml
+    template: ./templates/testinfra/kubeadm-kinder-verify-test-workloads.yaml
+  kinderWorkflowSpec:
+    targetFile: verify-test-workloads-{{ .InitVersion }}-{{ .KubernetesVersion }}.yaml
+    template: ./templates/workflows/verify-test-workloads.yaml
+    additionalFiles:
+    - ./templates/workflows/verify-test-workloads-tasks.yaml
+  jobs:
+  - initVersion: 0
+    kubernetesVersion: latest
+  - initVersion: -1
+    kubernetesVersion: 0
+  - initVersion: -2
+    kubernetesVersion: -1
+  - initVersion: -3
+    kubernetesVersion: -2
+
 - name: regular
   testInfraJobSpec:
     targetFile: kubeadm-kinder.yaml

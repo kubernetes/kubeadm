@@ -51,6 +51,12 @@ var actionRegistry = map[string]func(*status.Cluster, *RunOptions) error{
 	"kubeadm-upgrade": func(c *status.Cluster, flags *RunOptions) error {
 		return KubeadmUpgrade(c, flags.upgradeVersion, flags.patchesDir, flags.ignorePreflightErrors, flags.wait, flags.vLevel)
 	},
+	"create-test-workloads": func(c *status.Cluster, flags *RunOptions) error {
+		return createTestWorkloads(c, flags.wait)
+	},
+	"verify-test-workloads": func(c *status.Cluster, flags *RunOptions) error {
+		return verifyTestWorkloads(c, flags.wait)
+	},
 	"kubeadm-reset": func(c *status.Cluster, flags *RunOptions) error {
 		return KubeadmReset(c, flags.vLevel)
 	},
