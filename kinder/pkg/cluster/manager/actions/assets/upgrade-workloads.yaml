@@ -1,0 +1,106 @@
+namespace:
+  metadata:
+    name: kinder-upgrade-workloads
+service:
+  metadata:
+    name: statefulset
+    namespace: kinder-upgrade-workloads
+  spec:
+    clusterIP: None
+    selector:
+      kinder-upgrade-workload: statefulset
+    ports:
+    - port: 80
+rc:
+  metadata:
+    name: rc
+    namespace: kinder-upgrade-workloads
+  spec:
+    replicas: 1
+    selector:
+      kinder-upgrade-workload: rc
+    template:
+      metadata:
+        labels:
+          kinder-upgrade-workload: rc
+      spec:
+        containers:
+        - name: pause
+          image: PAUSE_IMAGE
+          imagePullPolicy: Never
+rs:
+  metadata:
+    name: rs
+    namespace: kinder-upgrade-workloads
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        kinder-upgrade-workload: rs
+    template:
+      metadata:
+        labels:
+          kinder-upgrade-workload: rs
+      spec:
+        containers:
+        - name: pause
+          image: PAUSE_IMAGE
+          imagePullPolicy: Never
+deployment:
+  metadata:
+    name: deployment
+    namespace: kinder-upgrade-workloads
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        kinder-upgrade-workload: deployment
+    template:
+      metadata:
+        labels:
+          kinder-upgrade-workload: deployment
+      spec:
+        containers:
+        - name: pause
+          image: PAUSE_IMAGE
+          imagePullPolicy: Never
+daemonset:
+  metadata:
+    name: daemonset
+    namespace: kinder-upgrade-workloads
+  spec:
+    selector:
+      matchLabels:
+        kinder-upgrade-workload: daemonset
+    template:
+      metadata:
+        labels:
+          kinder-upgrade-workload: daemonset
+      spec:
+        tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+        containers:
+        - name: pause
+          image: PAUSE_IMAGE
+          imagePullPolicy: Never
+statefulset:
+  metadata:
+    name: statefulset
+    namespace: kinder-upgrade-workloads
+  spec:
+    replicas: 1
+    serviceName: statefulset
+    selector:
+      matchLabels:
+        kinder-upgrade-workload: statefulset
+    template:
+      metadata:
+        labels:
+          kinder-upgrade-workload: statefulset
+      spec:
+        containers:
+        - name: pause
+          image: PAUSE_IMAGE
+          imagePullPolicy: Never
