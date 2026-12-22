@@ -66,7 +66,7 @@ func runE(flags *flagpole, cmd *cobra.Command, args []string) error {
 	switch strings.ToLower(flags.CRI) {
 	case "containerd":
 		// Use build base image from Kind
-		return errors.New("kinder doesn't support building base images for conainerd. Use a base image from Kind")
+		return errors.New("kinder doesn't support building base images for containerd. Use a base image from Kind")
 	case "docker":
 		// Use build base image from kinder
 		ctx := base.NewBuildContext(
